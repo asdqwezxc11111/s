@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Сокращалка ссылок</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0d1117; color: #e6edf3; max-width: 480px; margin: 40px auto; padding: 0 16px; }
+    label { display: block; margin: 16px 0 4px; }
+    input, button { box-sizing: border-box; width: 100%; padding: 10px; border-radius: 6px; border: 1px solid #30363d; font: inherit; }
+    input { background: #161b22; color: inherit; }
+    button { margin-top: 16px; background: #238636; color: #fff; cursor: pointer; }
+    button:disabled { opacity: .6; }
+    a { color: #58a6ff; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <h1>Сокращалка</h1>
+  <form id="form">
+    <label for="url">Длинная ссылка</label>
+    <input id="url" type="url" required placeholder="https://...">
+
+    <label for="code">Короткое имя (можно оставить пустым)</label>
+    <input id="code" pattern="[A-Za-z0-9_\-]+" title="Латинские буквы, цифры, - и _">
+
+    <div id="tokenBox">
+      <label for="token">Токен GitHub (нужен один раз)</label>
+      <input id="token" type="password" required autocomplete="off">
+    </div>
+
+    <button id="btn">Сократить</button>
+  </form>
+  <p id="out"></p>
+  <button id="copy" type="button" hidden>Скопировать</button>
+  <p><a href="#" id="change" hidden>Сменить токен</a></p>
+
+  <script>
+    const OWNER = "asdqwezxc11111";
+    const REPO = "s";
+    const API = `https://api.github.com/repos/${OWNER}/${REPO}/contents/links.json`;
+    const SITE = `https://${OWNER}.github.io/${REPO}/`;
+
+    const $ = id => document.getElementById(id);
+    try { $("token").value = localStorage.getItem("gh_token") || ""; } catch {}
+
+    const showToken = show => { $("tokenBox").hidden = !show; $("change").hidden = show; };
+    showToken(!$("token").value);
+    $("change").onclick = e => { e.preventDefault(); showToken(true); $("token").select(); };
+
+    let short = "";
+    $("copy").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(short);
+        $("copy").textContent = "Скопировано ✓";
+      } catch {
+        $("copy").textContent = "Не получилось, выделите ссылку вручную";
+      }
+    };
+
+    const decode = b64 => new TextDecoder().decode(Uint8Array.from(atob(b64.replace(/\s/g, "")), c => c.charCodeAt(0)));
+    const encode = str => btoa(String.fromCharCode(...new TextEncoder().encode(str)));
+
+    async function github(token, options = {}) {
+      const res = await fetch(API, {
+        ...options,
+        cache: "no-store",
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" }
+      });
+      if (res.status === 401) throw new Error("Токен неверный или просрочен.");
+      if (res.status === 403 || res.status === 404) throw new Error("Нет доступа. Проверьте права токена и наличие links.json.");
+      if (!res.ok) throw new Error("Ошибка GitHub: " + res.status + ". Попробуйте ещё раз.");
+      return res.json();
+    }
+
+    $("form").addEventListener("submit", async e => {
+      e.preventDefault();
+      const token = $("token").value.trim();
+      const url = $("url").value.trim();
+      let code = $("code").value.trim();
+      $("btn").disabled = true;
+      $("out").textContent = "Сохраняю…";
+      $("copy").hidden = true;
+
+      try {
+        if (!/^https?:\/\//i.test(url)) throw new Error("Ссылка должна начинаться с http:// или https://");
+        const file = await github(token);
+        const links = JSON.parse(decode(file.content));
+
+        if (!code) {
+          do { code = Math.random().toString(36).slice(2, 7); } while (Object.hasOwn(links, code));
+        } else if (Object.hasOwn(links, code)) {
+          throw new Error("Такое имя уже занято.");
+        }
+        links[code] = url;
+
+        await github(token, {
+          method: "PUT",
+          body: JSON.stringify({
+            message: "Добавить ссылку " + code,
+            content: encode(JSON.stringify(links, null, 2) + "\n"),
+            sha: file.sha
+          })
+        });
+        try { localStorage.setItem("gh_token", token); } catch {}
+
+        const a = document.createElement("a");
+        a.href = a.textContent = short = SITE + code;
+        $("out").replaceChildren("Готово (заработает через 1–2 минуты): ", a);
+        $("url").value = $("code").value = "";
+        $("copy").textContent = "Скопировать";
+        $("copy").hidden = false;
+        showToken(false);
+      } catch (err) {
+        $("out").textContent = err.message;
+        showToken(true);
+      } finally {
+        $("btn").disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
