@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Переход по ссылке</title>
+</head>
+<body>
+  <p id="msg">Перенаправляю…</p>
+  <script>
+    // Имя репозитория со слешами. Для репозитория ЛОГИН.github.io или своего домена: "/"
+    const BASE = "/s/";
+
+    const msg = document.getElementById("msg");
+    const code = location.pathname.slice(BASE.length).replace(/\/+$/, "");
+
+    fetch(BASE + "links.json", { cache: "no-cache" })
+      .then(r => {
+        if (!r.ok) throw new Error(r.status);
+        return r.json();
+      })
+      .then(links => {
+        if (Object.hasOwn(links, code)) location.replace(links[code]);
+        else msg.textContent = "Такой короткой ссылки нет.";
+      })
+      .catch(() => { msg.textContent = "Не удалось загрузить список ссылок."; });
+  </script>
+</body>
+</html>
