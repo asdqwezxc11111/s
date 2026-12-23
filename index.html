@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Сокращалка</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:460px;margin:40px auto;padding:0 16px}
+  input,button{box-sizing:border-box;width:100%;padding:12px;margin:6px 0;border-radius:8px;border:1px solid #444;background:#1c1c1c;color:#eee;font-size:16px}
+  button{background:#6d4aff;border:0;cursor:pointer}
+  button:disabled{opacity:.5}
+  button.secondary{background:#2a2a2a;border:1px solid #444}
+  details{margin-top:24px;color:#aaa}
+  #status{min-height:3em;line-height:1.45;white-space:pre-line}
+  #status.err{color:#ff8a8a}
+  #status.ok{color:#8ee08e}
+</style>
+</head>
+<body>
+<h2>Сократить ссылку</h2>
+<form id="form">
+  <input id="long" placeholder="Длинная ссылка" required>
+  <input id="name" placeholder="Своё имя (необязательно)">
+  <button id="go">Сократить и скопировать</button>
+</form>
+<p id="status"></p>
+<input id="result" readonly hidden>
+<button id="copy" type="button" hidden>Скопировать ещё раз</button>
+
+<details id="settings">
+  <summary>Настройки (один раз)</summary>
+  <input id="repo" placeholder="ник/репозиторий" autocomplete="off">
+  <input id="token" type="password" placeholder="GitHub token" autocomplete="off">
+  <button id="check" type="button" class="secondary">Проверить подключение</button>
+</details>
+
+<script>
+const $ = id => document.getElementById(id);
+const statusEl = $("status");
+const setStatus = (text, cls) => { statusEl.className = cls || ""; statusEl.textContent = text; };
+
+for (const id of ["repo", "token"]) {
+  try { $(id).value = localStorage.getItem(id) || ""; } catch {}
+  $(id).onchange = () => { try { localStorage.setItem(id, $(id).value.trim()); } catch {} };
+}
+if (!$("repo").value || !$("token").value) $("settings").open = true;
+
+const copy = text => navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject();
+const randomKey = () => Array.from(crypto.getRandomValues(new Uint8Array(4)),
+  n => "abcdefghijkmnpqrstuvwxyz23456789"[n % 32]).join("");
+
+// Принимает и "ник/репозиторий", и полную ссылку https://github.com/ник/репозиторий(.git)
+function parseRepo(value) {
+  const s = String(value).trim()
+    .replace(/^https?:\/\/(www\.)?github\.com\//i, "")
+    .replace(/\.git$/i, "")
+    .replace(/^\/+|\/+$/g, "");
+  const m = s.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+  return m ? m[1] + "/" + m[2] : null;
+}
+// В токене GitHub только ASCII-символы: убираем случайные пробелы и переводы строк
+function cleanToken(value) {
+  return String(value).replace(/[^\x21-\x7E]/g, "");
+}
+function b64encode(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+function b64decode(text) {
+  const bin = atob(text.replace(/\s/g, ""));
+  const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+// GET можно повторить при обрыве связи, PUT — нельзя (иначе можно получить 409)
+async function request(url, options, tries) {
+  let lastErr;
+  for (let i = 0; i < (tries || 1); i++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 20000);
+    try {
+      return await fetch(url, Object.assign({ cache: "no-store", signal: ctl.signal }, options));
+    } catch (e) {
+      lastErr = e;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (i + 1 < (tries || 1)) await new Promise(r => setTimeout(r, 800));
+  }
+  throw new Error("нет связи с api.github.com (" + (lastErr && lastErr.name === "AbortError" ? "таймаут" : "запрос заблокирован или нет сети") + ")");
+}
+
+function explainConnectionError() {
+  return "Не удалось связаться с api.github.com. Токен и репозиторий тут ни при чём — браузер вообще не получил ответ от GitHub.\n" +
+    "1) Открой в этом же браузере https://api.github.com — должна открыться страница с JSON. Если не открывается, мешают сеть/VPN/прокси/блокировщик.\n" +
+    "2) Если страница открыта не с GitHub Pages, а как файл или во встроенном предпросмотре — открой её по адресу сайта https://…";
+}
+
+function githubError(status, what) {
+  if (status === 401) return "GitHub не принял токен (401). Скопируй токен заново: он должен начинаться с ghp_ или github_pat_ и быть без пробелов";
+  if (status === 403) return "GitHub отказал в доступе (403). Нужно право Contents: Read and write на этот репозиторий (для classic-токена — галочка repo)";
+  if (status === 404) return "Репозиторий или файл links.json не найден (404). Проверь «ник/репозиторий» и что токен имеет доступ к этому репозиторию";
+  if (status === 409) return "Файл links.json только что изменился (409). Попробуй ещё раз";
+  return "GitHub ответил ошибкой " + status + " при " + what;
+}
+
+$("check").onclick = async () => {
+  const repo = parseRepo($("repo").value), token = cleanToken($("token").value);
+  if (!repo) { $("settings").open = true; setStatus("Репозиторий: нужно «ник/репозиторий», например ivan/my-links", "err"); return; }
+  if (!token) { setStatus("Вставь GitHub token", "err"); return; }
+  setStatus("Проверяю связь с GitHub…");
+  try {
+    const res = await request("https://api.github.com/repos/" + repo + "/contents/links.json", {
+      headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json" }
+    }, 2);
+    if (!res.ok) { setStatus(githubError(res.status, "чтении links.json"), "err"); return; }
+    const file = await res.json();
+    try { JSON.parse(b64decode(file.content)); }
+    catch { setStatus("Файл links.json в репозитории повреждён (не читается как JSON)", "err"); return; }
+    setStatus("Связь есть, токен принят, links.json читается. Можно сокращать.", "ok");
+  } catch (err) {
+    setStatus(explainConnectionError() + "\nТехнически: " + err.message, "err");
+  }
+};
+
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  $("result").hidden = $("copy").hidden = true;
+
+  if (location.protocol !== "http:" && location.protocol !== "https:") {
+    $("settings").open = true;
+    setStatus("Эта страница открыта не с сайта (локальный файл или предпросмотр). Загрузи index.html, 404.html и links.json в репозиторий GitHub и открой сайт через GitHub Pages (https://…).", "err");
+    return;
+  }
+
+  const repo = parseRepo($("repo").value), token = cleanToken($("token").value);
+  if (!repo) { $("settings").open = true; setStatus("В настройках укажи репозиторий в формате «ник/репозиторий» (например ivan/my-links)", "err"); return; }
+  if (!token) { $("settings").open = true; setStatus("В настройках укажи GitHub token", "err"); return; }
+
+  let url;
+  try {
+    let raw = $("long").value.trim();
+    if (!/^https?:\/\//i.test(raw)) raw = "https://" + raw;
+    url = new URL(raw).href;
+  } catch { setStatus("Это не похоже на ссылку", "err"); return; }
+
+  const key = $("name").value.trim().toLowerCase() || randomKey();
+  if (!/^[a-z0-9-]+$/.test(key) || key === "index" || key === "404") {
+    setStatus("Имя: латиница, цифры, дефис (и не index/404)", "err"); return;
+  }
+  // Работает и для сайта в корне (user.github.io), и для проекта (user.github.io/repo/)
+  const short = new URL(key, new URL("./", location.href).href).href;
+
+  // копируем сразу по клику, иначе браузер может запретить
+  const copied = copy(short).then(() => true, () => false);
+
+  $("go").disabled = true;
+  setStatus("Сохраняю…");
+  try {
+    const api = "https://api.github.com/repos/" + repo + "/contents/links.json";
+    const headers = { Authorization: "Bearer " + token, Accept: "application/vnd.github+json" };
+
+    const get = await request(api, { headers }, 2);
+    if (!get.ok) throw new Error(githubError(get.status, "чтении links.json"));
+    const file = await get.json();
+
+    let links;
+    try { links = JSON.parse(b64decode(file.content)); }
+    catch { throw new Error("Файл links.json в репозитории повреждён (не читается как JSON)"); }
+    if (!links || typeof links !== "object" || Array.isArray(links)) throw new Error("Файл links.json должен содержать объект { \"имя\": \"ссылка\" }");
+
+    if (Object.hasOwn(links, key)) throw new Error("Имя «" + key + "» уже занято");
+    links[key] = url;
+
+    const put = await request(api, {
+      method: "PUT", headers,
+      body: JSON.stringify({ message: "add " + key, sha: file.sha, content: b64encode(JSON.stringify(links, null, 2) + "\n") })
+    }, 1);
+    if (!put.ok) throw new Error(githubError(put.status, "сохранении"));
+
+    setStatus((await copied ? "Скопировано. " : "Скопируй кнопкой ниже. ") + "Заработает через 1–2 минуты.", "ok");
+    $("result").value = short;
+    $("result").hidden = $("copy").hidden = false;
+    $("form").reset();
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    if (/^нет связи с api\.github\.com/.test(msg)) {
+      setStatus(explainConnectionError() + "\nТехнически: " + msg, "err");
+    } else {
+      setStatus("Ошибка: " + msg + ". Ссылка не создана.", "err");
+    }
+  }
+  $("go").disabled = false;
+};
+
+$("copy").onclick = () => copy($("result").value)
+  .then(() => setStatus("Скопировано", "ok"),
+        () => { $("result").select(); setStatus("Нажми Cmd+C / Ctrl+C"); });
+</script>
+</body>
+</html>

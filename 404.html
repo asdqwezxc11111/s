@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Переход по ссылке…</title>
+<p id="msg">Открываю…</p>
+<script>
+(async () => {
+  const msg = document.getElementById("msg");
+  const path = location.pathname.replace(/\/+$/, "");
+  const key = (path.split("/").pop() || "").toLowerCase();
+  if (!key) { msg.textContent = "Нет такой ссылки"; return; }
+
+  // links.json лежит рядом с 404.html: в корне сайта или в папке проекта на GitHub Pages
+  const dir = path.slice(0, path.lastIndexOf("/") + 1);
+  const bases = dir === "/" ? ["/"] : [dir, "/"];
+  let links = null, gotResponse = false;
+  for (const base of bases) {
+    try {
+      const res = await fetch(new URL(base + "links.json?t=" + Date.now(), location.href).href, { cache: "no-store" });
+      gotResponse = true;
+      if (res.ok) { links = await res.json(); break; }
+    } catch {}
+  }
+
+  if (!links) {
+    msg.textContent = gotResponse ? "Нет такой ссылки" : "Ошибка сети, обнови страницу";
+    return;
+  }
+  const target = Object.hasOwn(links, key) ? links[key] : null;
+  if (typeof target === "string" && /^https?:\/\//i.test(target)) location.replace(target);
+  else msg.textContent = "Нет такой ссылки";
+})();
+</script>
+</html>
